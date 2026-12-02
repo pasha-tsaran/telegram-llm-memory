@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import httpx
 
-from compare import phase
+from tests.telegram_fixture import phase
 from llm import Ollama
 from memory import Context, Memory, RECENT_PAIRS
 
@@ -17,11 +17,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "bot.sqlite3"
         self.prompts = []
-        self.model = Ollama()
-        await self.model.client.aclose()
-        self.model.client = httpx.AsyncClient(
-            base_url="http://test", transport=httpx.MockTransport(self.ollama_reply)
-        )
+        self.model = Ollama(transport=httpx.MockTransport(self.ollama_reply))
         self.addAsyncCleanup(self.model.close)
 
     def ollama_reply(self, request):
@@ -72,6 +68,18 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         db = Memory(self.path)
         try:
             self.assertEqual(db.get(1).recent, [["Я Алла.", "Принято."]])
+        finally:
+            db.close()
+
+    async def test_failed_fact_selection_keeps_reply_and_earlier_facts(self):
+        await phase("memory", [(1, "Я Алла.")], self.path, self.model)
+        with patch.object(self.model, "extract_facts", side_effect=ValueError("invalid JSON")):
+            rows = await phase("memory", [(1, "Еду в Тулу.")], self.path, self.model)
+        self.assertEqual(rows[0][2], "Принято.")
+        db = Memory(self.path)
+        try:
+            self.assertEqual(db.get(1).facts, ["Я Алла."])
+            self.assertEqual(db.get(1).recent[-1], ["Еду в Тулу.", "Принято."])
         finally:
             db.close()
 

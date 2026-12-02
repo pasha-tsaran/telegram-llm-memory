@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!requirements.txt
+!bot.py
+!conversation.py
+!telegram_app.py
+!settings.py
+!llm.py
+!memory.py
+!compare.py
+!tests/
+!tests/*.py

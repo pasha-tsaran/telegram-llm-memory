@@ -3,19 +3,16 @@
 import argparse
 import asyncio
 import json
-import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telegram import Update
-from telegram.request import BaseRequest
 
-from bot import MODES, ROOT, build_app
 from llm import Ollama
-from memory import Memory
+from settings import MODES, ROOT, model_name
+from tests.telegram_fixture import phase
 
 PHASES = [
     ("Накопление истории", [
@@ -46,63 +43,6 @@ PHASES = [
 ]
 
 
-class TelegramFixture(BaseRequest):
-    """Локальный транспорт: принимает отправляемый SDK ответ, не меняет текст."""
-
-    identity = {"id": 9, "first_name": "Test", "is_bot": True, "username": "local_memory_bot"}
-
-    def __init__(self):
-        self.sent = []
-
-    @property
-    def read_timeout(self):
-        return None
-
-    async def initialize(self):
-        pass
-
-    async def shutdown(self):
-        pass
-
-    async def do_request(self, url, method, request_data=None, **kwargs):
-        endpoint = url.rsplit("/", 1)[-1]
-        if endpoint == "getMe":
-            result = self.identity
-        elif endpoint == "sendMessage":
-            params = request_data.parameters
-            self.sent.append(params["text"])
-            result = {"message_id": 1, "date": 1, "from": self.identity, "text": params["text"],
-                      "chat": {"id": params["chat_id"], "type": "private"}}
-        else:
-            raise AssertionError(f"Неожиданный вызов Bot API: {endpoint}")
-        return 200, json.dumps({"ok": True, "result": result}).encode()
-
-
-async def phase(mode, steps, db_path, model):
-    transport = TelegramFixture()
-    memory = Memory(db_path) if mode == "memory" else None
-    app = build_app(mode, "9:local-test", model, memory, transport)
-    rows = []
-    try:
-        async with app:
-            for index, (user_id, text) in enumerate(steps, 1):
-                transport.sent.clear()
-                update = Update.de_json({
-                    "update_id": index,
-                    "message": {"message_id": index, "date": 1, "text": text,
-                                "from": {"id": user_id, "is_bot": False, "first_name": "User"},
-                                "chat": {"id": user_id, "type": "private"}},
-                }, app.bot)
-                await app.process_update(update)
-                if not transport.sent or transport.sent[0].startswith("Не удалось обработать запрос"):
-                    raise RuntimeError(f"Нет ответа на шаге {index} ({mode}). Проверьте Ollama.")
-                rows.append([user_id, text, "".join(transport.sent)])
-    finally:
-        if memory is not None:
-            memory.close()
-    return rows
-
-
 async def worker(args):
     model = Ollama()
     try:
@@ -115,7 +55,7 @@ async def worker(args):
 def report(output):
     sections = [
         "# Сравнение диалогов", "",
-        f"Модель `{os.getenv('OLLAMA_MODEL', 'qwen3.5:9b')}`, температура 0, seed 42. "
+        f"Модель `{model_name()}`, температура 0, seed 42. "
         "На текстовые реплики отвечает Ollama, команды обрабатывает бот. Каждый этап запускается в новом процессе Python. "
         "Входящие сообщения и отправку ответов имитирует локальный транспорт Telegram. "
         "Обработчик сообщений, модель и SQLite те же, что при запуске ботов.", "",
@@ -126,7 +66,7 @@ def report(output):
             for mode in MODES:
                 cmd = [sys.executable, __file__, "--phase", str(i), "--mode", mode,
                        "--db", str(Path(temp) / "memory.sqlite3")]
-                print(f"{title} / {mode}", flush=True)
+                print(f"{title} / {mode}", file=sys.stderr, flush=True)
                 result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE)
                 runs.append(json.loads(result.stdout))
             sections.extend([f"## {title}", ""])
@@ -135,9 +75,13 @@ def report(output):
                 sections.extend([f"### Собеседник {uid} · {question}", "",
                                  "**С памятью**", "", stored.replace("\n", "\n\n"), "",
                                  "**Без памяти**", "", single.replace("\n", "\n\n"), ""])
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text("\n".join(sections), encoding="utf-8")
-    print(output)
+    markdown = "\n".join(sections)
+    if output == Path("-"):
+        print(markdown)
+    else:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(markdown, encoding="utf-8")
+        print(output)
 
 
 if __name__ == "__main__":

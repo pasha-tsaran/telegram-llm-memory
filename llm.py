@@ -1,10 +1,16 @@
 """Общий запрос к одной модели Ollama для обоих ботов."""
 
 import json
+import logging
 import os
 import re
 
 import httpx
+
+from memory import Context
+from settings import model_name
+
+LOG = logging.getLogger(__name__)
 
 SYSTEM = """Ты русскоязычный собеседник. Отвечай кратко и по существу.
 Когда пользователь просит вспомнить его данные, используй только то, что он сообщил.
@@ -23,11 +29,13 @@ EXTRACT = """Выбери высказывания, в которых автор
 
 
 class Ollama:
-    def __init__(self):
-        self.model = os.getenv("OLLAMA_MODEL", "qwen3.5:9b")
+    def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None):
+        self.model = model_name()
         self.client = httpx.AsyncClient(
             base_url=os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/"),
-            timeout=httpx.Timeout(120, connect=8),
+            # Первый запрос может одновременно загружать веса и прогревать GPU в Docker.
+            timeout=httpx.Timeout(300, connect=8),
+            transport=transport,
         )
 
     async def chat(self, system, text, response_format=None):
@@ -50,20 +58,28 @@ class Ollama:
             raise ValueError("Пустой ответ модели")
         return content.strip()
 
-    async def answer(self, text, context):
+    async def answer(self, text: str, context: Context | None) -> tuple[str, list[str]]:
         system = SYSTEM
         if context and (context.facts or context.recent):
             system += "\nСохранённый контекст этого пользователя (JSON):\n" + context.as_json()
         reply = await self.chat(system, text)
         if context is None:
             return reply, []
+        try:
+            facts = await self.extract_facts(text)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            LOG.warning("Ответ получен, отбор фактов не удался (%s)", type(exc).__name__)
+            facts = []
+        return reply, facts
+
+    async def extract_facts(self, text: str) -> list[str]:
         candidates = [
             s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text)
             if s.strip() and not s.rstrip().endswith("?")
             and not s.lstrip().casefold().startswith("если ")
         ]
         if not candidates:
-            return reply, []
+            return []
         schema = {
             "type": "object",
             "properties": {"facts": {"type": "array", "items": {"type": "string", "enum": candidates}}},
@@ -76,8 +92,7 @@ class Ollama:
         facts = data.get("facts")
         if not isinstance(facts, list) or not all(isinstance(item, str) for item in facts):
             raise ValueError("Некорректный список фактов")
-        grounded = [sentence[:320] for sentence in candidates if sentence in facts]
-        return reply, grounded
+        return [sentence[:320] for sentence in candidates if sentence in facts]
 
     async def close(self):
         await self.client.aclose()

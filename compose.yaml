@@ -1,0 +1,97 @@
+name: telegram-llm-memory
+
+x-model: &model
+  OLLAMA_URL: http://ollama:11434
+  OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:9b}
+
+x-python: &python
+  build:
+    context: .
+    target: runtime
+  image: telegram-llm-memory-app:local
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+
+x-bot: &bot
+  <<: *python
+  profiles: [telegram]
+  restart: "on-failure:3"
+  depends_on:
+    check-tokens:
+      condition: service_completed_successfully
+    model-init:
+      condition: service_completed_successfully
+
+x-dev: &dev
+  <<: *python
+  profiles: [tools]
+  image: telegram-llm-memory-dev:local
+  build:
+    context: .
+    target: dev
+
+services:
+  check-tokens:
+    <<: *python
+    profiles: [telegram]
+    network_mode: none
+    environment:
+      MEMORY_BOT_TOKEN: ${MEMORY_BOT_TOKEN:-}
+      STATELESS_BOT_TOKEN: ${STATELESS_BOT_TOKEN:-}
+    command: ["python", "-m", "settings"]
+
+  ollama:
+    image: ollama/ollama:0.40.13
+    restart: unless-stopped
+    volumes: [models:/root/.ollama]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  model-init:
+    image: ollama/ollama:0.40.13
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:9b}
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ['ollama show "$$OLLAMA_MODEL" >/dev/null 2>&1 || exec ollama pull "$$OLLAMA_MODEL"']
+
+  memory:
+    <<: *bot
+    command: ["python", "bot.py", "memory"]
+    environment:
+      <<: *model
+      MEMORY_BOT_TOKEN: ${MEMORY_BOT_TOKEN:-}
+      MEMORY_DB: /app/data/memory.sqlite3
+    volumes: [memory-data:/app/data]
+
+  stateless:
+    <<: *bot
+    command: ["python", "bot.py", "stateless"]
+    environment:
+      <<: *model
+      STATELESS_BOT_TOKEN: ${STATELESS_BOT_TOKEN:-}
+
+  tests:
+    <<: *dev
+    network_mode: none
+    command: ["python", "-m", "unittest", "discover", "-v"]
+
+  compare:
+    <<: *dev
+    depends_on:
+      model-init:
+        condition: service_completed_successfully
+    environment: *model
+    command: ["python", "compare.py", "--output", "-"]
+
+volumes:
+  models:
+  memory-data:
